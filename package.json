@@ -1,0 +1,27 @@
+{
+  "name": "wb-figma-bridge",
+  "version": "1.0.0",
+  "description": "Local MCP bridge that lets WorkBuddy read and edit the Figma desktop client for free, via a local development plugin.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "wb-figma-bridge": "src/cli.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "doctor": "node scripts/doctor.mjs",
+    "test": "node --test test/*.test.mjs",
+    "mock-plugin": "node scripts/mock-plugin.mjs"
+  },
+  "files": [
+    "src",
+    "plugin",
+    "scripts",
+    "skill",
+    "README.md",
+    "LICENSE"
+  ]
+}
