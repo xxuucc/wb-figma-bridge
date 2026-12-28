@@ -1,22 +1,25 @@
 ---
 name: figma-local
-description: "通过本机桥接（wb-figma-bridge）读写 Figma 桌面端当前打开的文件：读结构/变量/截图、执行 use_figma 脚本、批量改文字颜色、导出 PNG。Use when: 按 Figma 做/改页面、设计评审、读设计稿、改设计稿、导出设计图、核对 token、Figma 节点读写。Triggers: Figma, 设计稿, 设计评审, 改设计稿, 读设计稿, figma 节点, figma 变量, 导出设计图, figma-local。"
+description: "通过按需本地桥接（wb-figma-bridge）读写 Figma 桌面端当前打开的文件：读结构/变量/截图、执行 use_figma 脚本、批量改文字颜色、导出 PNG。按需自动连接，无需用户手动启动任何后台服务。Use when: 按 Figma 做/改页面、设计评审、读设计稿、改设计稿、导出设计图、核对 token、Figma 节点读写。Triggers: Figma, 设计稿, 设计评审, 改设计稿, 读设计稿, figma 节点, figma 变量, 导出设计图, figma-local。"
 ---
 
 # figma-local
 
 通过 `figma-local` MCP 连接器操作 Figma 桌面端**当前打开的文档**（Figma Plugin API，本地开发插件，免费，不需要 Figma Dev/Full 席位）。依赖连接器 `figma-local` 的 8 个工具：`figma_status`、`figma_select`、`figma_read`、`figma_use`、`figma_edit`、`figma_screenshot`、`figma_rollback`、`figma_call`。
 
+## 按需连接（无需手动开启）
+
+- 直接调用 `figma_*` 工具即可：运行时会自动拉起本地按需桥、等 Figma 插件自动重连（冷启动约 1 秒），完成后空闲几秒自动断开，**没有任何常驻后台服务**。不要让用户“先启动桥/保持已连接”。
+- 需要先探测 Figma 是否可用时用 `figma_status({connect:true})`（或 `{probe:true}`）；`figma_status({})` 只读不唤醒。
+- 仅当工具返回 `NO_CONNECTION` 时：请用户在 Figma 桌面端打开目标文件并运行**一次**插件「Plugins → Development → WorkBuddy to Figma · Local」（面板显示“待命”即可），然后直接重试；不要反复刷调用。
+- 多文件同时打开时用 `figma_select`（connectionId / fileKey / 文件名片段）选定目标文件；选择会被记住，桥重启后自动恢复。
+- 同一任务的多次读写尽量连续完成（默认空闲 5 秒才关桥），减少冷启动等待。
+
 ## 何时用
 
 - 读 Figma 节点/变量/组件，做设计评审或设计稿对照。
 - 按 Figma 修改设计稿（文字、颜色、简单几何、结构性脚本），或导出节点截图做证据。
 - 不用于产品范围裁决；不替代项目自己的 UI 规范。
-
-## 前置检查
-
-1. 先调 `figma_status`。`connections` 为空或 `activeConnectionId` 为 null → 停下，让用户在 Figma 桌面端打开目标文件并运行插件「WorkBuddy to Figma · Local」（面板保持打开），不要反复重试。
-2. 有多个连接时，用 `figma_select`（connectionId / fileKey / 文件名片段）选定目标文件后再操作。
 
 ## Token 预算纪律（强制）
 
@@ -30,9 +33,9 @@ description: "通过本机桥接（wb-figma-bridge）读写 Figma 桌面端当�
 
 | 目的 | 工具 | 要点 |
 |---|---|---|
-| 连接/文件状态 | `figma_status` | `probe:true` 顺带取当前页名 |
-| 多文件切换 | `figma_select` | 唯一匹配才生效 |
-| 只读结构/变量/组件/字体 | `figma_read` | `method` 默认 `get_metadata`；参数透传 `{nodeId, depth, profile, maxBytes}` |
+| 连接探测/状态 | `figma_status` | 默认只读不唤醒；`connect:true` 按需连接，`probe:true` 顺带取当前页名 |
+| 多文件切换 | `figma_select` | 唯一匹配才生效；选择会被记住 |
+| 只读结构/变量/组件/字体 | `figma_read` | 自动按需连接；`method` 默认 `get_metadata`；参数透传 `{nodeId, depth, profile, maxBytes}` |
 | 脚本读写（复杂改动） | `figma_use` | `code` 是 async 函数体，可访问 `figma` 与 `dsh`；只返回需要的字段 |
 | 批量改文字/颜色/简单属性 | `figma_edit` | `ops`: `set_text` / `set_fills` / `set_properties`，每节点每批一条 |
 | 截图存本地 | `figma_screenshot` | 传 `nodeId`（或先选中单个节点）；返回路径与尺寸 |

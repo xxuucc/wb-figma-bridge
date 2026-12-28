@@ -1,4 +1,4 @@
-globalThis.DSH_FIGMA_BOOTSTRAP = {"version":"0.4.1-wb.1","port":__WB_FIGMA_PORT__,"token":"__WB_FIGMA_TOKEN__"};
+globalThis.DSH_FIGMA_BOOTSTRAP = {"version":"0.4.1-wb.2","port":__WB_FIGMA_PORT__,"token":"__WB_FIGMA_TOKEN__"};
 globalThis.DSH_FIGMA_VERSION = "0.4.1";
 /* MIT — Copyright (c) 2026 Duoasa. Public figma-use helper contract, local implementation. */
 ;(function (scope) {

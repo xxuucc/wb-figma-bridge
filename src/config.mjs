@@ -7,6 +7,15 @@ import { fileURLToPath } from 'node:url';
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_PORT = 3765;
 export const RESERVED_PORTS = new Set([3055, 3845]);
+export const DEFAULT_IDLE_MS = 5_000;
+export const DEFAULT_CONNECT_WAIT_MS = 6_000;
+
+function parseNonNegativeInt(value, fallback, name) {
+  if (value === undefined || value === '') return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) throw new Error(`${name} 必须是非负整数，当前为 ${value}`);
+  return Math.trunc(n);
+}
 
 export function loadConfig({ env = process.env, cwd = process.cwd() } = {}) {
   const home = path.resolve(env.WB_FIGMA_HOME || path.join(os.homedir(), '.wb-figma'));
@@ -17,11 +26,15 @@ export function loadConfig({ env = process.env, cwd = process.cwd() } = {}) {
   if (RESERVED_PORTS.has(rawPort)) {
     throw new Error(`端口 ${rawPort} 被 DSH 桥(3055)或官方 Figma MCP(3845)占用，请换一个端口`);
   }
+  const idleMs = parseNonNegativeInt(env.WB_FIGMA_IDLE_MS, DEFAULT_IDLE_MS, 'WB_FIGMA_IDLE_MS');
+  const connectWaitMs = parseNonNegativeInt(env.WB_FIGMA_CONNECT_WAIT_MS, DEFAULT_CONNECT_WAIT_MS, 'WB_FIGMA_CONNECT_WAIT_MS');
   return {
     repoRoot: REPO_ROOT,
     home,
     port: rawPort,
     host: '127.0.0.1',
+    idleMs,
+    connectWaitMs,
     tokenPath: path.join(home, 'bridge-token'),
     pluginDir: path.join(home, 'plugin'),
     pluginManifest: path.join(home, 'plugin', 'manifest.json'),

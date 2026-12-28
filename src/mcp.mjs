@@ -1,12 +1,13 @@
 import readline from 'node:readline';
 
 export const PROTOCOL_VERSION = '2025-06-18';
-const SERVER_INFO = { name: 'figma-local', version: '1.0.0' };
+const SERVER_INFO = { name: 'figma-local', version: '1.1.0' };
 const INSTRUCTIONS = [
-  'figma-local 通过本机桥接服务操作 Figma 桌面端当前打开的文档（Figma Plugin API，免费，无需 Figma 付费席位）。',
-  '使用顺序：figma_status 确认插件已连接 → 只读定位（figma_read，先钉 nodeId）→ 一次批量写入（figma_use / figma_edit）→ 校验（figma_read 或 figma_screenshot）。',
+  'figma-local 通过按需本机桥接操作 Figma 桌面端当前打开的文档（Figma Plugin API，免费，无需 Figma 付费席位）。',
+  '按需连接：没有常驻后台服务，也不需要用户先手动启动任何进程。直接调用 figma_* 工具即可——运行时会在需要时拉起本地桥、等待插件自动重连，空闲后自动退出并释放端口。',
+  '使用顺序：需要探测时 figma_status({connect:true}) → 只读定位（figma_read，先钉 nodeId）→ 一次批量写入（figma_use / figma_edit）→ 校验（figma_read 或 figma_screenshot）。',
   '结果过大时工具会落盘并返回 fullResultPath；截图只返回本地文件路径。不要整页加载或返回整棵节点树。',
-  '插件未连接时先让用户在 Figma 桌面端运行插件「WorkBuddy to Figma · Local」，不要反复重试。',
+  '仅当返回 NO_CONNECTION 时，才需要用户在 Figma 桌面端打开目标文件并运行一次插件「WorkBuddy to Figma · Local」；不要反复重试。',
 ].join('\n');
 
 function reply(id, result) {

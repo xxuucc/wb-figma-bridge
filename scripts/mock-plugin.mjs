@@ -18,7 +18,8 @@ if (!token) {
   process.stderr.write('缺少 bridge-token，请先运行 node scripts/setup.mjs\n');
   process.exit(1);
 }
-const client = createBridgeClient({ baseUrl: config.baseUrl, token });
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function handle(method, args = {}) {
   switch (method) {
@@ -44,33 +45,37 @@ function handle(method, args = {}) {
   }
 }
 
-async function post(pathname, body) {
+async function post(pathname, body, timeout = 25_000) {
   const response = await fetch(`${config.baseUrl}${pathname}`, {
     method: 'POST',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeout),
   });
-  if (!response.ok) throw new Error(`${pathname} HTTP ${response.status}`);
-  return response.json();
+  const text = await response.text();
+  const data = text ? JSON.parse(text) : {};
+  if (!response.ok) {
+    const error = new Error(`${pathname} HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
+  return data;
 }
 
+// 和真实插件一样：按需桥未启动时进入待命，每 250ms 轻量探测一次，桥出现后自动连接
 async function main() {
   const clientId = crypto.randomUUID();
-  const connected = await post('/connect', { name, editorType: 'figma', fileKey: 'mock-file-key', clientId, companionVersion: 'mock-1.0.0' });
-  process.stdout.write(`mock plugin connected: ${connected.connectionId}\n`);
-  let running = true;
-  process.on('SIGINT', async () => {
-    running = false;
+  let connectionId = null;
+  let announced = false;
+  for (;;) {
     try {
-      await post('/disconnect', { connectionId: connected.connectionId });
-    } catch {
-      /* ignore */
-    }
-    process.exit(0);
-  });
-  while (running) {
-    try {
-      const job = await post('/poll', { connectionId: connected.connectionId });
+      if (!connectionId) {
+        const connected = await post('/connect', { name, editorType: 'figma', fileKey: 'mock-file-key', clientId, companionVersion: 'mock-1.1.0' });
+        connectionId = connected.connectionId;
+        announced = false;
+        process.stdout.write(`mock plugin connected: ${connectionId}\n`);
+      }
+      const job = await post('/poll', { connectionId });
       if (!job.id) continue;
       let result;
       try {
@@ -78,15 +83,22 @@ async function main() {
       } catch (error) {
         result = { id: job.id, ok: false, error: String(error.message || error) };
       }
-      await post('/result', { connectionId: connected.connectionId, ...result });
+      await post('/result', { connectionId, ...result });
       process.stdout.write(`handled ${job.method} (${job.id})\n`);
-    } catch (error) {
-      process.stderr.write(`mock plugin error: ${error.message}\n`);
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+    } catch {
+      if (connectionId) {
+        connectionId = null;
+        process.stdout.write('mock plugin: bridge went idle, back to standby (no background service)\n');
+      } else if (!announced) {
+        announced = true;
+        process.stdout.write('mock plugin: standby, waiting for an on-demand bridge from a figma_* call…\n');
+      }
+      await sleep(250);
     }
   }
 }
 
+process.on('SIGINT', () => process.exit(0));
 main().catch((error) => {
   process.stderr.write(`${error.message}\n`);
   process.exit(1);

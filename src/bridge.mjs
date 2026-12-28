@@ -9,7 +9,9 @@ export const MAX_QUEUE = 8;
 export const MAX_BODY_BYTES = 32 * 1024 * 1024;
 export const STALE_CONNECTION_MS = 10 * 60_000;
 export const SERVER_NAME = 'wb-figma-bridge';
-export const VERSION = '1.0.0';
+export const VERSION = '1.1.0';
+export const NO_CONNECTION_MESSAGE =
+  'Figma 插件未连接：请在 Figma 桌面端打开目标文件，运行一次插件「Plugins → Development → WorkBuddy to Figma · Local」（面板可保持打开，待命时会自动重连）。';
 
 export const METHOD_TIMEOUTS = {
   use_figma: 180_000,
@@ -42,6 +44,7 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
   const connections = new Map();
   const waiters = [];
   const queue = [];
+  const connectionWaiters = new Set();
   let pending = null;
   let activeConnectionId = null;
   const startedAt = Date.now();
@@ -125,6 +128,33 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
     }
   }
 
+  function notifyConnectionWaiters() {
+    for (const waiter of [...connectionWaiters]) waiter.onConnect();
+  }
+
+  function waitForConnection(timeoutMs = DEFAULT_TIMEOUT_MS) {
+    if (connections.size) return Promise.resolve(listConnections());
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        connectionWaiters.delete(waiter);
+      };
+      const waiter = {
+        onConnect: () => {
+          cleanup();
+          resolve(listConnections());
+        },
+        onFail: (error) => {
+          cleanup();
+          reject(error);
+        },
+      };
+      const timer = setTimeout(() => waiter.onFail(bridgeError('NO_CONNECTION', NO_CONNECTION_MESSAGE)), timeoutMs);
+      timer.unref?.();
+      connectionWaiters.add(waiter);
+    });
+  }
+
   function pump() {
     while (!pending && queue.length) {
       const job = queue[0];
@@ -155,7 +185,7 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
       const connectionId = options.connectionId || activeConnectionId;
       const conn = connectionId ? connections.get(connectionId) : null;
       if (!conn) {
-        reject(bridgeError('NO_CONNECTION', 'Figma 插件未连接：请在 Figma 桌面端打开目标文件，运行插件「WorkBuddy to Figma · Local」并保持面板打开。'));
+        reject(bridgeError('NO_CONNECTION', NO_CONNECTION_MESSAGE));
         return;
       }
       if (queue.length + (pending ? 1 : 0) >= MAX_QUEUE) {
@@ -351,6 +381,7 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
           connections.set(conn.id, conn);
           if (!activeConnectionId) activeConnectionId = conn.id;
           log(`connected: ${conn.name || '未命名'} (${conn.editorType || 'unknown'}) ${conn.fileKey || ''}`);
+          notifyConnectionWaiters();
         }
         send(res, 200, { connectionId: conn.id });
         return;
@@ -474,6 +505,8 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
         }
       }
       waiters.length = 0;
+      for (const waiter of [...connectionWaiters]) waiter.onFail(bridgeError('BRIDGE_STOPPED', '桥接服务已停止（按需桥空闲退出）'));
+      connectionWaiters.clear();
       if (pending) {
         const job = pending;
         pending = null;
@@ -491,5 +524,5 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
     });
   }
 
-  return { mode: 'owner', call, status, select, start, stop, connections, get port() { return server?.address()?.port ?? port; } };
+  return { mode: 'owner', call, status, select, waitForConnection, start, stop, connections, get port() { return server?.address()?.port ?? port; } };
 }

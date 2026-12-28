@@ -5,7 +5,7 @@ import test from 'node:test';
 import { createBridgeClient } from '../src/bridge-client.mjs';
 import { createMcpHandler } from '../src/mcp.mjs';
 import { createTools } from '../src/tools.mjs';
-import { createFakePlugin, makeConfig, post, startBridge, TOKEN } from './helpers.mjs';
+import { createAutoPlugin, createFakePlugin, isListening, post, sleep, startBridge, startRuntime, TOKEN } from './helpers.mjs';
 
 const TINY_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
 
@@ -34,21 +34,24 @@ function handler(method, args) {
   }
 }
 
-test('tools: status before connection and after plugin connects', async () => {
-  const ctx = await startBridge();
-  const config = makeConfig(ctx.dir, ctx.port);
-  const tools = createTools({ bridge: ctx.bridge, config, cwd: ctx.dir });
+test('tools: status stays standby without waking the bridge; probe/connect wakes it on demand', async () => {
+  const ctx = await startRuntime({ idleMs: 120, connectWaitMs: 1_000 });
+  const tools = createTools({ runtime: ctx.runtime, config: ctx.config, cwd: ctx.dir });
   assert.equal(tools.definitions.length, 8);
   try {
     const offline = JSON.parse((await tools.invoke('figma_status', {})).text);
     assert.equal(offline.ok, true);
+    assert.equal(offline.mode, 'standby');
+    assert.equal(offline.running, false);
     assert.equal(offline.connections.length, 0);
+    // 只读状态不会唤醒按需桥：端口仍未监听
+    assert.equal(await isListening(ctx.port), false);
 
-    const plugin = createFakePlugin({ baseUrl: ctx.baseUrl, handler });
-    await plugin.start();
+    const plugin = await createAutoPlugin({ baseUrl: ctx.baseUrl, handler }).start();
     const online = await tools.invoke('figma_status', { probe: true });
     assert.equal(online.isError, false);
     const data = JSON.parse(online.text);
+    assert.equal(data.mode, 'owner');
     assert.equal(data.connections.length, 1);
     assert.equal(data.probe.currentPage.name, 'Page 1');
 
@@ -57,19 +60,39 @@ test('tools: status before connection and after plugin connects', async () => {
     assert.equal(read.value.currentPage.name, 'Page 1');
     assert.match(read.operationId, /^[0-9a-f-]{36}$/);
     await plugin.stop();
+
+    // 空闲后自动退出
+    await sleep(400);
+    assert.equal(await isListening(ctx.port), false);
+    const idle = JSON.parse((await tools.invoke('figma_status', {})).text);
+    assert.equal(idle.mode, 'standby');
+    assert.equal(idle.connections.length, 0);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('tools: NO_CONNECTION error carries actionable hint and leaves no background service', async () => {
+  const ctx = await startRuntime({ idleMs: 100, connectWaitMs: 150 });
+  const tools = createTools({ runtime: ctx.runtime, config: ctx.config, cwd: ctx.dir });
+  try {
+    const result = await tools.invoke('figma_read', {});
+    assert.equal(result.isError, true);
+    const payload = JSON.parse(result.text);
+    assert.equal(payload.code, 'NO_CONNECTION');
+    assert.match(payload.hint, /WorkBuddy to Figma · Local/);
+    await sleep(300);
+    assert.equal(await isListening(ctx.port), false);
   } finally {
     await ctx.close();
   }
 });
 
 test('tools: use/edit/rollback/screenshot/truncation/call', async () => {
-  const ctx = await startBridge();
-  const config = makeConfig(ctx.dir, ctx.port);
-  const tools = createTools({ bridge: ctx.bridge, config, cwd: ctx.dir });
-  const plugin = createFakePlugin({ baseUrl: ctx.baseUrl, handler });
+  const ctx = await startRuntime({ idleMs: 5_000 });
+  const tools = createTools({ runtime: ctx.runtime, config: ctx.config, cwd: ctx.dir });
+  const plugin = await createAutoPlugin({ baseUrl: ctx.baseUrl, handler }).start();
   try {
-    await plugin.start();
-
     const used = JSON.parse((await tools.invoke('figma_use', { code: 'return {ok:true}', trackCreated: true })).text);
     assert.equal(used.ok, true);
     assert.equal(used.value.changed, 1);
@@ -107,8 +130,8 @@ test('tools: use/edit/rollback/screenshot/truncation/call', async () => {
 
     const generic = JSON.parse((await tools.invoke('figma_call', { method: 'resolve_fonts', args: { fonts: [] } })).text);
     assert.equal(generic.value.method, 'resolve_fonts');
-    await plugin.stop();
   } finally {
+    await plugin.stop();
     await ctx.close();
   }
 });
@@ -142,9 +165,8 @@ test('client mode: second MCP process reuses the running bridge over /call', asy
 });
 
 test('MCP handler: initialize, tools/list, tools/call, unknown method', async () => {
-  const ctx = await startBridge();
-  const config = makeConfig(ctx.dir, ctx.port);
-  const tools = createTools({ bridge: ctx.bridge, config, cwd: ctx.dir });
+  const ctx = await startRuntime({ idleMs: 5_000 });
+  const tools = createTools({ runtime: ctx.runtime, config: ctx.config, cwd: ctx.dir });
   const mcp = createMcpHandler({ tools });
   try {
     const init = await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } });

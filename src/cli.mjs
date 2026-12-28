@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-import { createBridge, SERVER_NAME, VERSION } from './bridge.mjs';
 import { createBridgeClient } from './bridge-client.mjs';
+import { VERSION } from './bridge.mjs';
 import { ensureToken, loadConfig, readToken } from './config.mjs';
 import { attachStdio, createMcpHandler } from './mcp.mjs';
+import { createRuntime } from './runtime.mjs';
 import { createTools } from './tools.mjs';
 
 const log = (line) => process.stderr.write(`[figma-local] ${line}\n`);
@@ -25,55 +26,49 @@ async function main() {
     const client = createBridgeClient({ baseUrl: config.baseUrl, token });
     try {
       const status = await client.verify();
-      process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
-    } catch (error) {
-      log(`桥接服务未运行或不可达：${error.message}`);
-      process.exitCode = 1;
+      process.stdout.write(
+        `${JSON.stringify({ ...status, session: 'on-demand', note: '桥正按需运行（某个会话的 figma 工具调用唤醒），空闲后会自动退出' }, null, 2)}\n`,
+      );
+    } catch {
+      process.stdout.write(
+        `${JSON.stringify(
+          {
+            ok: true,
+            mode: 'standby',
+            running: false,
+            baseUrl: config.baseUrl,
+            note: '按需桥未运行：没有后台任务。调用任意 figma_* 工具会自动启动并连接 Figma 插件，空闲后自动退出。',
+          },
+          null,
+          2,
+        )}\n`,
+      );
     }
     return;
   }
 
   const token = ensureToken(config.home);
-  let bridge;
-  const owned = createBridge({
-    token,
-    port: config.port,
-    host: config.host,
-    logDir: config.requestsDir,
-    log: (line) => log(line),
-  });
-  try {
-    await owned.start();
-    bridge = owned;
-    log(`bridge ready on http://${config.host}:${owned.port} (pid ${process.pid}, owner)`);
-  } catch (error) {
-    if (error.code !== 'EADDRINUSE') throw error;
-    const client = createBridgeClient({ baseUrl: config.baseUrl, token });
-    try {
-      await client.verify();
-    } catch (probeError) {
-      log(`端口 ${config.port} 已被其它程序占用，且不是 ${SERVER_NAME}：${probeError.message}`);
-      process.exit(1);
-    }
-    bridge = client;
-    log(`bridge already running on port ${config.port}; reusing it as client`);
-  }
-
-  const tools = createTools({ bridge, config, cwd: process.cwd() });
+  const runtime = createRuntime({ config, token, log });
+  const tools = createTools({ runtime, config, cwd: process.cwd() });
   const handler = createMcpHandler({ tools });
-  attachStdio(handler, { log });
+  const rl = attachStdio(handler, { log });
 
-  const shutdown = async () => {
+  let closing = false;
+  const shutdown = async (code = 0) => {
+    if (closing) return;
+    closing = true;
     try {
-      if (bridge?.mode === 'owner') await bridge.stop();
+      await runtime.shutdown();
     } catch {
       /* ignore */
     }
-    process.exit(0);
+    process.exit(code);
   };
-  process.on('SIGTERM', shutdown);
-  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', () => void shutdown(0));
+  process.on('SIGINT', () => void shutdown(0));
+  rl.on('close', () => void shutdown(0));
   process.on('unhandledRejection', (error) => log(`unhandled rejection: ${error?.stack || error}`));
+  log('mcp ready (on-demand bridge: idle until a figma tool call, no background service)');
 }
 
 main().catch((error) => {

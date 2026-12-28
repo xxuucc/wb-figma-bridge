@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createBridgeClient } from '../src/bridge-client.mjs';
 import { loadConfig, readToken, isValidToken } from '../src/config.mjs';
+import { createRuntime } from '../src/runtime.mjs';
 
 const args = process.argv.slice(2);
 const live = args.includes('--live');
@@ -106,26 +107,39 @@ async function main() {
     const client = createBridgeClient({ baseUrl: config.baseUrl, token });
     try {
       running = await client.verify();
-      record('PASS', `桥接服务运行中：pid ${running.pid}，端口 ${running.port}，连接 ${running.connections.length} 个`);
+      record('PASS', `检测到按需桥正被其它会话唤醒中：pid ${running.pid}，端口 ${running.port}，连接 ${running.connections.length} 个（空闲后会自动退出）`);
     } catch {
       const state = await portAvailable(config.port);
-      record(state === 'free' ? 'PASS' : 'FAIL', state === 'free' ? `端口 ${config.port} 空闲（桥接服务随 WorkBuddy 会话启动）` : `端口 ${config.port} 被其它程序占用`);
+      record(state === 'free' ? 'PASS' : 'FAIL', state === 'free' ? `端口 ${config.port} 空闲（按需桥未运行：没有后台任务）` : `端口 ${config.port} 被其它程序占用`);
     }
   }
 
+  record('PASS', `按需桥参数：空闲 ${config.idleMs}ms 后自动退出；等待插件重连 ${config.connectWaitMs}ms（WB_FIGMA_IDLE_MS / WB_FIGMA_CONNECT_WAIT_MS 可调）`);
+
   if (live) {
-    if (!running) {
-      record('FAIL', '--live：桥接服务未运行。先在 WorkBuddy 里触发一次 figma_status，或手动运行 node src/cli.mjs');
-    } else if (!running.connections.length) {
-      record('FAIL', '--live：还没有 Figma 文件连接。打开 Figma 桌面端 → 运行插件「WorkBuddy to Figma · Local」');
+    if (!token) {
+      record('FAIL', '--live：缺少配对令牌，无法按需连接');
     } else {
-      const client = createBridgeClient({ baseUrl: config.baseUrl, token });
+      const runtime = createRuntime({ config, token });
       try {
-        const { result } = await client.call('get_metadata', { depth: 0 }, { timeoutMs: 10_000 });
-        const page = result?.value?.currentPage;
-        record('PASS', `--live：插件往返正常，当前页「${page?.name || '未知'}」`);
+        const liveStatus = await runtime.status({ connect: true });
+        if (!liveStatus.connections?.length) {
+          record('FAIL', `--live：${config.connectWaitMs}ms 内没有 Figma 插件连接。请在 Figma 桌面端打开目标文件并运行插件「WorkBuddy to Figma · Local」`);
+        } else {
+          const { result } = await runtime.call('get_metadata', { depth: 0 }, { timeoutMs: 10_000 });
+          const page = result?.value?.currentPage;
+          record('PASS', `--live：按需拉起桥 + 插件往返正常，当前页「${page?.name || '未知'}」`);
+        }
       } catch (error) {
-        record('FAIL', `--live：插件往返失败：${error.message}`);
+        record('FAIL', `--live：按需连接失败：${error.message}`);
+      } finally {
+        await runtime.shutdown();
+      }
+      if (running) {
+        record('PASS', '本次按需桥已退出；另一会话唤醒的桥会在空闲后自行退出');
+      } else {
+        const after = await portAvailable(config.port);
+        record(after === 'free' ? 'PASS' : 'FAIL', after === 'free' ? `按需桥已退出，端口 ${config.port} 已释放（无后台任务残留）` : `按需桥退出后端口 ${config.port} 仍被占用`);
       }
     }
   }

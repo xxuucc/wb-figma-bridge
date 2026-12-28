@@ -69,7 +69,7 @@ function clampChars(value) {
   return Math.min(Math.max(Math.trunc(n), 2_000), HARD_MAX_CHARS);
 }
 
-export function createTools({ bridge, config, cwd = process.cwd() }) {
+export function createTools({ runtime, config, cwd = process.cwd() }) {
   const shotsDir = config.shotsDir;
   const requestsDir = config.requestsDir;
 
@@ -135,11 +135,13 @@ export function createTools({ bridge, config, cwd = process.cwd() }) {
   const definitions = [
     {
       name: 'figma_status',
-      description: '查看 WorkBuddy–Figma 本地桥状态：已连接的 Figma 文件、当前活动文件、待执行任务、插件路径。probe=true 时顺带读取当前页名。开始任何 Figma 操作前先调用它确认插件已连接。',
+      description:
+        '查看 WorkBuddy–Figma 按需桥状态：桥是否在运行、已连接的 Figma 文件、当前活动文件、待执行任务、插件路径。默认只读不唤醒（未使用时不产生后台任务）；传 connect:true 会按需拉起桥并等待 Figma 插件自动重连（约 1–2 秒），probe:true 额外读取当前页名。任何 figma_* 操作本身都会自动完成按需连接，无需先手动启动任何服务。',
       inputSchema: {
         type: 'object',
         properties: {
-          probe: { type: 'boolean', description: '为 true 时通过插件读取当前文件页名（一次轻量 get_metadata）。' },
+          connect: { type: 'boolean', description: '为 true 时按需启动桥并等待 Figma 插件连接（探测 Figma 是否可用）。' },
+          probe: { type: 'boolean', description: '为 true 时按需连接并通过插件读取当前文件页名（一次轻量 get_metadata）。' },
         },
         additionalProperties: false,
       },
@@ -249,22 +251,22 @@ export function createTools({ bridge, config, cwd = process.cwd() }) {
     try {
       switch (name) {
         case 'figma_status': {
-          const current = await bridge.status();
+          const wantsConnect = args.connect === true || args.probe === true;
+          const current = await runtime.status({ connect: wantsConnect });
           const output = {
-            ok: true,
-            mode: bridge.mode ?? 'owner',
             bridge: {
               baseUrl: config.baseUrl,
               home: config.home,
               pluginManifest: config.pluginManifest,
               tokenPath: config.tokenPath,
               shotsDir,
+              lifecycle: 'on-demand：静默时不占用端口、无后台任务；figma_* 调用时自动启动，空闲后自动退出',
             },
             ...current,
           };
           if (args.probe && current.activeConnectionId) {
             try {
-              const { result } = await bridge.call('get_metadata', { depth: 0 }, { timeoutMs: 15_000 });
+              const { result } = await runtime.call('get_metadata', { depth: 0 }, { timeoutMs: 15_000 });
               const value = result?.value ?? {};
               output.probe = {
                 currentPage: value.currentPage ? { id: value.currentPage.id, name: value.currentPage.name, type: value.currentPage.type } : null,
@@ -277,13 +279,13 @@ export function createTools({ bridge, config, cwd = process.cwd() }) {
           return { text: JSON.stringify(output, null, 2), isError: false };
         }
         case 'figma_select': {
-          const result = await bridge.select(args.connection);
+          const result = await runtime.select(args.connection);
           return { text: JSON.stringify({ ok: true, ...result }, null, 2), isError: false };
         }
         case 'figma_read': {
           const method = args.method || 'get_metadata';
           requireMethod(method, READ_METHODS);
-          const { jobId, result } = await bridge.call(method, args.args && typeof args.args === 'object' ? args.args : {});
+          const { jobId, result } = await runtime.call(method, args.args && typeof args.args === 'object' ? args.args : {});
           const text = formatOutcome({ operationId: jobId, result, maxChars: args.maxChars });
           return { text, isError: false };
         }
@@ -298,20 +300,20 @@ export function createTools({ bridge, config, cwd = process.cwd() }) {
             if (args.trackCreated) payload.trackCreated = true;
             if (args.verify && typeof args.verify === 'object') payload.verify = args.verify;
           }
-          const { jobId, result } = await bridge.call('use_figma', payload);
+          const { jobId, result } = await runtime.call('use_figma', payload);
           return { text: formatOutcome({ operationId: jobId, result, maxChars: args.maxChars }), isError: false };
         }
         case 'figma_edit': {
           if (!Array.isArray(args.ops) || !args.ops.length) throw new Error('ops 必须是非空数组');
           const payload = { ops: args.ops };
           if (args.maxOps !== undefined) payload.maxOps = args.maxOps;
-          const { jobId, result } = await bridge.call('batch_edit', payload);
+          const { jobId, result } = await runtime.call('batch_edit', payload);
           return { text: formatOutcome({ operationId: jobId, result, maxChars: args.maxChars }), isError: false };
         }
         case 'figma_screenshot': {
           let nodeId = args.nodeId;
           if (!nodeId) {
-            const { result: selection } = await bridge.call('get_selection', {}, { timeoutMs: 30_000 });
+            const { result: selection } = await runtime.call('get_selection', {}, { timeoutMs: 30_000 });
             const picked = selection?.value?.selection;
             if (!Array.isArray(picked) || picked.length !== 1) {
               throw new Error('未传 nodeId，且当前选区不是单个节点；请先选中一个节点或显式传 nodeId');
@@ -322,19 +324,19 @@ export function createTools({ bridge, config, cwd = process.cwd() }) {
           for (const key of ['scale', 'maxDimension', 'quality', 'contentsOnly']) {
             if (args[key] !== undefined) payload[key] = args[key];
           }
-          const { jobId, result } = await bridge.call('get_screenshot', payload);
+          const { jobId, result } = await runtime.call('get_screenshot', payload);
           const value = result?.value ?? {};
           const saved = formatOutcome({ operationId: jobId, result, maxChars: 20_000, preferredPath: args.path, baseName: value.name || value.id || 'shot' });
           return { text: saved, isError: false };
         }
         case 'figma_rollback': {
           if (typeof args.operationId !== 'string' || !args.operationId) throw new Error('operationId 必填');
-          const { result } = await bridge.call('rollback', { operationId: args.operationId });
+          const { result } = await runtime.call('rollback', { operationId: args.operationId });
           return { text: formatOutcome({ operationId: args.operationId, result, maxChars: args.maxChars }), isError: false };
         }
         case 'figma_call': {
           requireMethod(args.method, ALL_METHODS);
-          const { jobId, result } = await bridge.call(args.method, args.args && typeof args.args === 'object' ? args.args : {});
+          const { jobId, result } = await runtime.call(args.method, args.args && typeof args.args === 'object' ? args.args : {});
           return { text: formatOutcome({ operationId: jobId, result, maxChars: args.maxChars }), isError: false };
         }
         default: {
@@ -345,6 +347,9 @@ export function createTools({ bridge, config, cwd = process.cwd() }) {
       const payload = { ok: false, error: String(error?.message || error) };
       if (error?.code) payload.code = error.code;
       if (error?.details !== undefined) payload.details = error.details;
+      if (error?.code === 'NO_CONNECTION') {
+        payload.hint = '按需桥已就绪；只需用户在 Figma 桌面端运行一次插件「WorkBuddy to Figma · Local」，无需保持任何后台服务，之后重试即可自动连接。';
+      }
       return { text: JSON.stringify(payload, null, 2), isError: true };
     }
   }

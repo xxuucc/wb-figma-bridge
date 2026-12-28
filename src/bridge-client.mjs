@@ -1,4 +1,6 @@
-import { SERVER_NAME } from './bridge.mjs';
+import { NO_CONNECTION_MESSAGE, SERVER_NAME } from './bridge.mjs';
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function createBridgeClient({ baseUrl, token, timeoutMs = 30_000 }) {
   async function post(pathname, body, { timeout = timeoutMs } = {}) {
@@ -66,5 +68,19 @@ export function createBridgeClient({ baseUrl, token, timeoutMs = 30_000 }) {
       return data;
     },
     verify,
+    async waitForConnection(timeoutMs = 6000) {
+      const deadline = Date.now() + Math.max(0, timeoutMs);
+      for (;;) {
+        const data = await post('/status', {}, { timeout: 5000 });
+        if (Array.isArray(data?.connections) && data.connections.length) return data.connections;
+        const left = deadline - Date.now();
+        if (left <= 0) {
+          const error = new Error(NO_CONNECTION_MESSAGE);
+          error.code = 'NO_CONNECTION';
+          throw error;
+        }
+        await sleep(Math.min(200, left));
+      }
+    },
   };
 }
