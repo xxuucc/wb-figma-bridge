@@ -128,11 +128,13 @@ export function createFakePlugin({ baseUrl, token = TOKEN, name = 'Test File', f
 }
 
 export function makeConfig(dir, port, overrides = {}) {
+  const holdMs = overrides.holdMs ?? overrides.idleMs ?? 5_000;
   return {
     home: dir,
     port,
     host: '127.0.0.1',
-    idleMs: 5_000,
+    holdMs,
+    idleMs: holdMs,
     connectWaitMs: 1_500,
     tokenPath: path.join(dir, 'bridge-token'),
     pluginDir: path.join(dir, 'plugin'),
@@ -144,10 +146,11 @@ export function makeConfig(dir, port, overrides = {}) {
   };
 }
 
-export async function startRuntime({ idleMs = 5_000, connectWaitMs = 1_500, port: fixedPort = null } = {}) {
+export async function startRuntime({ holdMs = 5_000, idleMs, connectWaitMs = 1_500, port: fixedPort = null } = {}) {
   const port = fixedPort ?? (await freePort());
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-figma-runtime-'));
-  const config = makeConfig(dir, port, { idleMs, connectWaitMs });
+  const effectiveHoldMs = idleMs ?? holdMs;
+  const config = makeConfig(dir, port, { holdMs: effectiveHoldMs, connectWaitMs });
   const runtime = createRuntime({ config, token: TOKEN, log: () => {} });
   return {
     runtime,
@@ -164,7 +167,7 @@ export async function startRuntime({ idleMs = 5_000, connectWaitMs = 1_500, port
 
 /**
  * 模拟真实 Figma 插件：按需桥不存在时进入待命并快速轮询，桥出现后自动连接；
- * 桥空闲退出后回到待命，下一次桥启动再自动重连。
+ * 桥释放/保持窗口到期退出后回到待命，下一次桥启动再自动重连。
  */
 export function createAutoPlugin({ baseUrl, token = TOKEN, name = 'Test File', fileKey = 'file-key-1', handler, retryMs = 15 }) {
   let connectionId = null;

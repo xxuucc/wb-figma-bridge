@@ -35,9 +35,9 @@ function handler(method, args) {
 }
 
 test('tools: status stays standby without waking the bridge; probe/connect wakes it on demand', async () => {
-  const ctx = await startRuntime({ idleMs: 120, connectWaitMs: 1_000 });
+  const ctx = await startRuntime({ holdMs: 120, connectWaitMs: 1_000 });
   const tools = createTools({ runtime: ctx.runtime, config: ctx.config, cwd: ctx.dir });
-  assert.equal(tools.definitions.length, 8);
+  assert.equal(tools.definitions.length, 9);
   try {
     const offline = JSON.parse((await tools.invoke('figma_status', {})).text);
     assert.equal(offline.ok, true);
@@ -61,7 +61,7 @@ test('tools: status stays standby without waking the bridge; probe/connect wakes
     assert.match(read.operationId, /^[0-9a-f-]{36}$/);
     await plugin.stop();
 
-    // 空闲后自动退出
+    // 保持窗口到期后自动退出
     await sleep(400);
     assert.equal(await isListening(ctx.port), false);
     const idle = JSON.parse((await tools.invoke('figma_status', {})).text);
@@ -72,8 +72,41 @@ test('tools: status stays standby without waking the bridge; probe/connect wakes
   }
 });
 
+test('tools: figma_disconnect releases the held connection immediately; next call reconnects', async () => {
+  const ctx = await startRuntime({ holdMs: 5_000, connectWaitMs: 1_000 });
+  const tools = createTools({ runtime: ctx.runtime, config: ctx.config, cwd: ctx.dir });
+  const plugin = await createAutoPlugin({ baseUrl: ctx.baseUrl, handler }).start();
+  try {
+    const read = JSON.parse((await tools.invoke('figma_read', { method: 'get_metadata' })).text);
+    assert.equal(read.ok, true);
+    assert.equal(ctx.runtime.mode, 'owner');
+    assert.equal(await isListening(ctx.port), true);
+    const firstConnectionId = plugin.id;
+
+    const disconnected = await tools.invoke('figma_disconnect', {});
+    assert.equal(disconnected.isError, false);
+    const result = JSON.parse(disconnected.text);
+    assert.equal(result.ok, true);
+    assert.equal(result.released, true);
+    assert.equal(result.mode, 'standby');
+    assert.equal(ctx.runtime.mode, 'standby');
+    assert.equal(await isListening(ctx.port), false);
+    await sleep(80);
+    assert.equal(plugin.id, null, '插件应回到待命');
+
+    const again = JSON.parse((await tools.invoke('figma_read', { method: 'get_metadata' })).text);
+    assert.equal(again.ok, true);
+    assert.equal(ctx.runtime.mode, 'owner');
+    assert.notEqual(plugin.id, firstConnectionId);
+    assert.equal(await isListening(ctx.port), true);
+  } finally {
+    await plugin.stop();
+    await ctx.close();
+  }
+});
+
 test('tools: NO_CONNECTION error carries actionable hint and leaves no background service', async () => {
-  const ctx = await startRuntime({ idleMs: 100, connectWaitMs: 150 });
+  const ctx = await startRuntime({ holdMs: 100, connectWaitMs: 150 });
   const tools = createTools({ runtime: ctx.runtime, config: ctx.config, cwd: ctx.dir });
   try {
     const result = await tools.invoke('figma_read', {});
@@ -89,7 +122,7 @@ test('tools: NO_CONNECTION error carries actionable hint and leaves no backgroun
 });
 
 test('tools: use/edit/rollback/screenshot/truncation/call', async () => {
-  const ctx = await startRuntime({ idleMs: 5_000 });
+  const ctx = await startRuntime({ holdMs: 5_000 });
   const tools = createTools({ runtime: ctx.runtime, config: ctx.config, cwd: ctx.dir });
   const plugin = await createAutoPlugin({ baseUrl: ctx.baseUrl, handler }).start();
   try {
@@ -165,7 +198,7 @@ test('client mode: second MCP process reuses the running bridge over /call', asy
 });
 
 test('MCP handler: initialize, tools/list, tools/call, unknown method', async () => {
-  const ctx = await startRuntime({ idleMs: 5_000 });
+  const ctx = await startRuntime({ holdMs: 5_000 });
   const tools = createTools({ runtime: ctx.runtime, config: ctx.config, cwd: ctx.dir });
   const mcp = createMcpHandler({ tools });
   try {
@@ -179,6 +212,7 @@ test('MCP handler: initialize, tools/list, tools/call, unknown method', async ()
     const list = await mcp.handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     assert.deepEqual(list.result.tools.map((tool) => tool.name), [
       'figma_status',
+      'figma_disconnect',
       'figma_select',
       'figma_read',
       'figma_use',
@@ -203,4 +237,38 @@ test('MCP handler: initialize, tools/list, tools/call, unknown method', async ()
   } finally {
     await ctx.close();
   }
+});
+
+test('MCP handler: cancellation aborts in-flight tool and suppresses the response', async () => {
+  let receivedSignal = null;
+  let markStarted;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const tools = {
+    definitions: [{ name: 'slow_tool', inputSchema: { type: 'object', properties: {} } }],
+    invoke(name, args, options = {}) {
+      receivedSignal = options.signal;
+      return new Promise((resolve, reject) => {
+        markStarted();
+        receivedSignal.addEventListener(
+          'abort',
+          () => {
+            const error = new Error('cancelled');
+            error.code = 'CANCELLED';
+            reject(error);
+          },
+          { once: true },
+        );
+      });
+    },
+  };
+  const mcp = createMcpHandler({ tools });
+  const pending = mcp.handle({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'slow_tool', arguments: {} } });
+  await started;
+  assert.ok(receivedSignal);
+  const cancelled = await mcp.handle({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 9, reason: 'user stop' } });
+  assert.equal(cancelled, null);
+  assert.equal(receivedSignal.aborted, true);
+  assert.equal(await pending, null, '已取消的请求不应再回复');
 });

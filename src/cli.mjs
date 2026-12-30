@@ -27,7 +27,7 @@ async function main() {
     try {
       const status = await client.verify();
       process.stdout.write(
-        `${JSON.stringify({ ...status, session: 'on-demand', note: '桥正按需运行（某个会话的 figma 工具调用唤醒），空闲后会自动退出' }, null, 2)}\n`,
+        `${JSON.stringify({ ...status, session: 'on-demand', note: '桥正被某个会话按需保持（同一次需求内复用连接），需求结束/主动释放或保持窗口到期后自动退出' }, null, 2)}\n`,
       );
     } catch {
       process.stdout.write(
@@ -37,7 +37,7 @@ async function main() {
             mode: 'standby',
             running: false,
             baseUrl: config.baseUrl,
-            note: '按需桥未运行：没有后台任务。调用任意 figma_* 工具会自动启动并连接 Figma 插件，空闲后自动退出。',
+            note: '按需桥未运行：没有后台任务。调用任意 figma_* 工具会自动启动并连接 Figma 插件；同一次需求内保持复用，需求结束后自动退出。',
           },
           null,
           2,
@@ -54,9 +54,13 @@ async function main() {
   const rl = attachStdio(handler, { log });
 
   let closing = false;
-  const shutdown = async (code = 0) => {
+  const shutdown = async (code = 0, reason = 'exit') => {
     if (closing) return;
     closing = true;
+    log(`shutting down (${reason}): releasing on-demand bridge if any`);
+    // 兜底：桥清理卡住时也要强制退出，避免留下后台进程；进程退出本身也会释放端口
+    const force = setTimeout(() => process.exit(code), 1500);
+    force.unref?.();
     try {
       await runtime.shutdown();
     } catch {
@@ -64,11 +68,28 @@ async function main() {
     }
     process.exit(code);
   };
-  process.on('SIGTERM', () => void shutdown(0));
-  process.on('SIGINT', () => void shutdown(0));
-  rl.on('close', () => void shutdown(0));
-  process.on('unhandledRejection', (error) => log(`unhandled rejection: ${error?.stack || error}`));
-  log('mcp ready (on-demand bridge: idle until a figma tool call, no background service)');
+  process.on('SIGTERM', () => void shutdown(0, 'SIGTERM'));
+  process.on('SIGINT', () => void shutdown(0, 'SIGINT'));
+  process.on('SIGHUP', () => void shutdown(0, 'SIGHUP'));
+  rl.on('close', () => void shutdown(0, 'stdin closed'));
+  process.on('uncaughtException', (error) => {
+    log(`uncaught exception: ${error?.stack || error}`);
+    void shutdown(1, 'uncaughtException');
+  });
+  process.on('unhandledRejection', (error) => {
+    log(`unhandled rejection: ${error?.stack || error}`);
+    void shutdown(1, 'unhandledRejection');
+  });
+  // 其它路径直接 process.exit 时的同步兜底（closeSync 立即关闭监听与连接）
+  process.on('exit', () => {
+    try {
+      runtime.shutdownSync();
+    } catch {
+      /* ignore */
+    }
+  });
+  process.stdout.on('error', () => void shutdown(0, 'stdout closed'));
+  log('mcp ready (on-demand bridge: idle until a figma tool call; one connection held per request, released on disconnect or hold timeout)');
 }
 
 main().catch((error) => {

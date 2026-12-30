@@ -132,7 +132,7 @@ function main() {
     '  1. 打开 Figma 桌面端 → Plugins → Development → Import plugin from manifest…',
     `     选择：${path.join(pluginDir, 'manifest.json')}`,
     '  2. 打开目标设计文件，运行一次插件「WorkBuddy to Figma · Local」。插件平时处于“待命”，',
-    '     WorkBuddy 调 figma_* 时按需自动连接，用完自动断开——无需常驻任何后台服务。',
+    '     WorkBuddy 调 figma_* 时按需自动连接；同一次需求内复用连接，需求结束自动断开——无需常驻后台服务。',
     '  3. 重启 WorkBuddy（或新建会话），在连接器页对 figma-local 点“信任”。',
     '  4. 自检：node scripts/doctor.mjs --live（会按需拉起桥、完成一次往返后自动退出）',
     '',

@@ -107,14 +107,14 @@ async function main() {
     const client = createBridgeClient({ baseUrl: config.baseUrl, token });
     try {
       running = await client.verify();
-      record('PASS', `检测到按需桥正被其它会话唤醒中：pid ${running.pid}，端口 ${running.port}，连接 ${running.connections.length} 个（空闲后会自动退出）`);
+      record('PASS', `检测到按需桥正被其它会话按需保持中：pid ${running.pid}，端口 ${running.port}，连接 ${running.connections.length} 个（需求结束/释放后会自动退出）`);
     } catch {
       const state = await portAvailable(config.port);
       record(state === 'free' ? 'PASS' : 'FAIL', state === 'free' ? `端口 ${config.port} 空闲（按需桥未运行：没有后台任务）` : `端口 ${config.port} 被其它程序占用`);
     }
   }
 
-  record('PASS', `按需桥参数：空闲 ${config.idleMs}ms 后自动退出；等待插件重连 ${config.connectWaitMs}ms（WB_FIGMA_IDLE_MS / WB_FIGMA_CONNECT_WAIT_MS 可调）`);
+  record('PASS', `按需桥参数：一次需求内连接保持窗口 ${config.holdMs}ms（相邻调用间隔小于该值则复用连接，需求结束可主动释放）；等待插件重连 ${config.connectWaitMs}ms（WB_FIGMA_HOLD_MS / WB_FIGMA_CONNECT_WAIT_MS 可调）`);
 
   if (live) {
     if (!token) {
@@ -136,7 +136,7 @@ async function main() {
         await runtime.shutdown();
       }
       if (running) {
-        record('PASS', '本次按需桥已退出；另一会话唤醒的桥会在空闲后自行退出');
+        record('PASS', '本次按需桥已退出；另一会话保持的桥会在释放或保持窗口到期后自行退出');
       } else {
         const after = await portAvailable(config.port);
         record(after === 'free' ? 'PASS' : 'FAIL', after === 'free' ? `按需桥已退出，端口 ${config.port} 已释放（无后台任务残留）` : `按需桥退出后端口 ${config.port} 仍被占用`);

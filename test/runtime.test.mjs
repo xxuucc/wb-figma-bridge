@@ -5,7 +5,7 @@ import { createAutoPlugin, isListening, sleep, startRuntime } from './helpers.mj
 const echoHandler = (method, args) => ({ value: { method, args } });
 
 test('runtime: standby at rest, wakes on demand, plugin auto-reconnects, stops when idle', async () => {
-  const ctx = await startRuntime({ idleMs: 120, connectWaitMs: 1_500 });
+  const ctx = await startRuntime({ holdMs: 120, connectWaitMs: 1_500 });
   const plugin = await createAutoPlugin({ baseUrl: ctx.baseUrl, handler: echoHandler }).start();
   try {
     const initial = await ctx.runtime.status();
@@ -45,7 +45,7 @@ test('runtime: standby at rest, wakes on demand, plugin auto-reconnects, stops w
 });
 
 test('runtime: without plugin rejects NO_CONNECTION after connectWaitMs and releases port after idle', async () => {
-  const ctx = await startRuntime({ idleMs: 80, connectWaitMs: 200 });
+  const ctx = await startRuntime({ holdMs: 80, connectWaitMs: 200 });
   try {
     await assert.rejects(
       () => ctx.runtime.call('get_metadata', {}),
@@ -66,7 +66,7 @@ test('runtime: without plugin rejects NO_CONNECTION after connectWaitMs and rele
 });
 
 test('runtime: remembers selected file across idle restarts', async () => {
-  const ctx = await startRuntime({ idleMs: 120, connectWaitMs: 1_500 });
+  const ctx = await startRuntime({ holdMs: 120, connectWaitMs: 1_500 });
   const alpha = await createAutoPlugin({ baseUrl: ctx.baseUrl, name: 'Alpha Design', fileKey: 'file-a', handler: () => ({ value: { file: 'alpha' } }) }).start();
   const beta = await createAutoPlugin({ baseUrl: ctx.baseUrl, name: 'Beta Design', fileKey: 'file-b', handler: () => ({ value: { file: 'beta' } }) }).start();
   try {
@@ -93,8 +93,8 @@ test('runtime: remembers selected file across idle restarts', async () => {
 });
 
 test('runtime: second runtime reuses the owner bridge, then takes over after owner exits', async () => {
-  const owner = await startRuntime({ idleMs: 5_000, connectWaitMs: 1_500 });
-  const peer = await startRuntime({ port: owner.port, idleMs: 80, connectWaitMs: 1_500 });
+  const owner = await startRuntime({ holdMs: 5_000, connectWaitMs: 1_500 });
+  const peer = await startRuntime({ port: owner.port, holdMs: 80, connectWaitMs: 1_500 });
   const plugin = await createAutoPlugin({ baseUrl: owner.baseUrl, handler: () => ({ value: { via: 'plugin' } }) }).start();
   try {
     const first = await owner.runtime.call('get_metadata', {});
@@ -127,5 +127,137 @@ test('runtime: second runtime reuses the owner bridge, then takes over after own
     await plugin.stop();
     await owner.close();
     await peer.close();
+  }
+});
+
+test('runtime: keeps one connection across a request and renews the hold window on each call', async () => {
+  const ctx = await startRuntime({ holdMs: 400, connectWaitMs: 1_500 });
+  const plugin = await createAutoPlugin({ baseUrl: ctx.baseUrl, handler: echoHandler }).start();
+  try {
+    await ctx.runtime.call('get_metadata', { step: 1 });
+    const firstConnectionId = plugin.id;
+    const receivedAfterFirst = plugin.received.length;
+    assert.ok(firstConnectionId);
+    assert.equal(await isListening(ctx.port), true);
+
+    await sleep(250);
+    const second = await ctx.runtime.call('get_metadata', { step: 2 });
+    assert.equal(second.result.value.args.step, 2);
+    assert.equal(plugin.id, firstConnectionId, '同一需求内的多次调用应复用同一连接');
+    assert.equal(plugin.received.length, receivedAfterFirst + 1, '不应出现重连抖动');
+
+    await sleep(250); // 距首次调用 ~500ms（已超过 400ms 窗口），但距第二次调用 ~250ms
+    assert.equal(await isListening(ctx.port), true, '每次调用都应续期保持窗口');
+    assert.equal(ctx.runtime.mode, 'owner');
+
+    await sleep(330); // 距第二次调用 ~580ms > 400ms
+    assert.equal(await isListening(ctx.port), false, '保持窗口到期后应自动释放端口');
+    assert.equal(ctx.runtime.mode, 'standby');
+    await sleep(80);
+    assert.equal(plugin.id, null, '释放后插件应回到待命');
+  } finally {
+    await plugin.stop();
+    await ctx.close();
+  }
+});
+
+test('runtime: explicit release stops the bridge immediately and next call reconnects', async () => {
+  const ctx = await startRuntime({ holdMs: 60_000, connectWaitMs: 1_500 });
+  const plugin = await createAutoPlugin({ baseUrl: ctx.baseUrl, handler: echoHandler }).start();
+  try {
+    await ctx.runtime.call('get_metadata', {});
+    const firstConnectionId = plugin.id;
+    assert.equal(await isListening(ctx.port), true);
+
+    const released = await ctx.runtime.release();
+    assert.equal(released.ok, true);
+    assert.equal(released.released, true);
+    assert.equal(released.mode, 'standby');
+    assert.equal(ctx.runtime.mode, 'standby');
+    assert.equal(await isListening(ctx.port), false);
+
+    const standby = await ctx.runtime.status();
+    assert.equal(standby.mode, 'standby');
+    assert.equal(standby.connections.length, 0);
+
+    const again = await ctx.runtime.call('get_metadata', {});
+    assert.equal(again.result.value.method, 'get_metadata');
+    assert.equal(ctx.runtime.mode, 'owner');
+    assert.notEqual(plugin.id, firstConnectionId);
+  } finally {
+    await plugin.stop();
+    await ctx.close();
+  }
+});
+
+test('runtime: peer session activity keeps the owner bridge alive without flapping', async () => {
+  const owner = await startRuntime({ holdMs: 400, connectWaitMs: 1_500 });
+  const peer = await startRuntime({ port: owner.port, holdMs: 5_000, connectWaitMs: 1_500 });
+  const plugin = await createAutoPlugin({ baseUrl: owner.baseUrl, handler: echoHandler }).start();
+  try {
+    await owner.runtime.call('get_metadata', { from: 'owner' });
+    await sleep(250);
+    const viaPeer = await peer.runtime.call('get_metadata', { from: 'peer' });
+    assert.equal(viaPeer.result.value.args.from, 'peer');
+    assert.equal(peer.runtime.mode, 'client');
+
+    await sleep(250); // 距 owner 上次调用 ~500ms > 400ms，但 peer 刚调用过
+    assert.equal(await isListening(owner.port), true, '另一会话的调用不应被 owner 的保持窗口误断');
+    assert.equal(owner.runtime.mode, 'owner');
+
+    await sleep(450); // 距 peer 调用 ~700ms > 400ms
+    assert.equal(await isListening(owner.port), false);
+    assert.equal(owner.runtime.mode, 'standby');
+    const orphan = await peer.runtime.status();
+    assert.equal(orphan.mode, 'standby');
+  } finally {
+    await plugin.stop();
+    await owner.close();
+    await peer.close();
+  }
+});
+
+test('runtime: cancelling an in-flight call releases the connection instead of holding it', async () => {
+  const ctx = await startRuntime({ holdMs: 60_000, connectWaitMs: 1_500 });
+  const plugin = await createAutoPlugin({
+    baseUrl: ctx.baseUrl,
+    handler: async (method, args) => {
+      if (args.slow) await sleep(300);
+      return { value: { method, args } };
+    },
+  }).start();
+  try {
+    const controller = new AbortController();
+    const pending = ctx.runtime.call('get_metadata', { slow: true }, { signal: controller.signal });
+    const deadline = Date.now() + 800;
+    while (!plugin.received.length && Date.now() < deadline) await sleep(10);
+    assert.equal(plugin.received.length, 1);
+
+    controller.abort();
+    await assert.rejects(
+      () => pending,
+      (error) => error.code === 'CANCELLED',
+    );
+    assert.equal(ctx.runtime.mode, 'standby', '取消后应立即释放连接');
+    assert.equal(await isListening(ctx.port), false);
+  } finally {
+    await plugin.stop();
+    await ctx.close();
+  }
+});
+
+test('runtime: shutdownSync closes the listening socket as an abnormal-exit fallback', async () => {
+  const ctx = await startRuntime({ holdMs: 60_000, connectWaitMs: 1_500 });
+  const plugin = await createAutoPlugin({ baseUrl: ctx.baseUrl, handler: echoHandler }).start();
+  try {
+    await ctx.runtime.call('get_metadata', {});
+    assert.equal(await isListening(ctx.port), true);
+    ctx.runtime.shutdownSync();
+    await sleep(30);
+    assert.equal(await isListening(ctx.port), false);
+    assert.equal(ctx.runtime.mode, 'standby');
+  } finally {
+    await plugin.stop();
+    await ctx.close();
   }
 });

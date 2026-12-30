@@ -9,7 +9,7 @@ export const MAX_QUEUE = 8;
 export const MAX_BODY_BYTES = 32 * 1024 * 1024;
 export const STALE_CONNECTION_MS = 10 * 60_000;
 export const SERVER_NAME = 'wb-figma-bridge';
-export const VERSION = '1.1.0';
+export const VERSION = '1.2.0';
 export const NO_CONNECTION_MESSAGE =
   'Figma 插件未连接：请在 Figma 桌面端打开目标文件，运行一次插件「Plugins → Development → WorkBuddy to Figma · Local」（面板可保持打开，待命时会自动重连）。';
 
@@ -47,8 +47,13 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
   const connectionWaiters = new Set();
   let pending = null;
   let activeConnectionId = null;
+  let lastWorkAt = 0;
   const startedAt = Date.now();
   let server = null;
+
+  function markWork() {
+    lastWorkAt = Date.now();
+  }
 
   function audit(job, ok, error, resultBytes) {
     if (!logDir) return;
@@ -76,6 +81,7 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
     if (job.settled) return;
     job.settled = true;
     clearTimeout(job.timer);
+    if (job.signal && job.onAbort) job.signal.removeEventListener('abort', job.onAbort);
     let resultBytes = 0;
     try {
       resultBytes = result === undefined ? 0 : Buffer.byteLength(JSON.stringify(result));
@@ -132,11 +138,14 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
     for (const waiter of [...connectionWaiters]) waiter.onConnect();
   }
 
-  function waitForConnection(timeoutMs = DEFAULT_TIMEOUT_MS) {
+  function waitForConnection(timeoutMs = DEFAULT_TIMEOUT_MS, signal = null) {
+    if (signal?.aborted) return Promise.reject(bridgeError('CANCELLED', '请求已取消'));
     if (connections.size) return Promise.resolve(listConnections());
     return new Promise((resolve, reject) => {
+      const onAbort = () => waiter.onFail(bridgeError('CANCELLED', '请求已取消'));
       const cleanup = () => {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         connectionWaiters.delete(waiter);
       };
       const waiter = {
@@ -151,6 +160,7 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
       };
       const timer = setTimeout(() => waiter.onFail(bridgeError('NO_CONNECTION', NO_CONNECTION_MESSAGE)), timeoutMs);
       timer.unref?.();
+      signal?.addEventListener('abort', onAbort, { once: true });
       connectionWaiters.add(waiter);
     });
   }
@@ -182,6 +192,11 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
         reject(bridgeError('BAD_REQUEST', 'method 必填'));
         return;
       }
+      const signal = options.signal ?? null;
+      if (signal?.aborted) {
+        reject(bridgeError('CANCELLED', '请求已取消'));
+        return;
+      }
       const connectionId = options.connectionId || activeConnectionId;
       const conn = connectionId ? connections.get(connectionId) : null;
       if (!conn) {
@@ -192,6 +207,7 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
         reject(bridgeError('BUSY', '桥接队列已满，请等当前任务完成后再试'));
         return;
       }
+      markWork();
       const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : (METHOD_TIMEOUTS[method] ?? DEFAULT_TIMEOUT_MS);
       const job = {
         id: crypto.randomUUID(),
@@ -202,6 +218,8 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
         timeoutMs,
         settled: false,
         timer: null,
+        signal,
+        onAbort: null,
         resolve,
         reject,
       };
@@ -213,6 +231,16 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
         pump();
       }, timeoutMs);
       job.timer.unref?.();
+      if (signal) {
+        job.onAbort = () => {
+          const qi = queue.indexOf(job);
+          if (qi >= 0) queue.splice(qi, 1);
+          if (pending === job) pending = null;
+          settle(job, bridgeError('CANCELLED', '请求已取消，操作不会重放'));
+          pump();
+        };
+        signal.addEventListener('abort', job.onAbort, { once: true });
+      }
       queue.push(job);
       pump();
     });
@@ -243,6 +271,7 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
       connections: listConnections(),
       pending: pending ? { id: pending.id, method: pending.method, startedAt: new Date(pending.createdAt).toISOString() } : null,
       queueLength: queue.length,
+      lastWorkAtMs: lastWorkAt,
     };
   }
 
@@ -263,6 +292,7 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
       throw bridgeError('AMBIGUOUS', `匹配到多个 Figma 连接，请用 connectionId 指定：${matches.map((c) => `${c.name || '未命名'}(${c.id})`).join('、')}`);
     }
     activeConnectionId = matches[0].id;
+    markWork();
     return { ok: true, activeConnectionId, connection: listConnections().find((c) => c.id === activeConnectionId) };
   }
 
@@ -339,16 +369,17 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
       return;
     }
 
-    if (pathname === '/status') {
-      send(res, 200, status());
-      return;
-    }
-
     let body;
     try {
       body = await readJson(req);
     } catch (error) {
       send(res, error.code === 'PAYLOAD_TOO_LARGE' ? 413 : 400, { error: error.message });
+      return;
+    }
+
+    if (pathname === '/status') {
+      if (body?.touch === true) markWork();
+      send(res, 200, status());
       return;
     }
 
@@ -427,6 +458,7 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
           return;
         }
         pending = null;
+        markWork();
         if (body.ok) {
           settle(job, null, body.result ?? null);
         } else {
@@ -505,7 +537,7 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
         }
       }
       waiters.length = 0;
-      for (const waiter of [...connectionWaiters]) waiter.onFail(bridgeError('BRIDGE_STOPPED', '桥接服务已停止（按需桥空闲退出）'));
+      for (const waiter of [...connectionWaiters]) waiter.onFail(bridgeError('BRIDGE_STOPPED', '桥接服务已停止（按需桥已释放或保持窗口到期）'));
       connectionWaiters.clear();
       if (pending) {
         const job = pending;
@@ -524,5 +556,17 @@ export function createBridge({ token, port = 3765, host = '127.0.0.1', logDir = 
     });
   }
 
-  return { mode: 'owner', call, status, select, waitForConnection, start, stop, connections, get port() { return server?.address()?.port ?? port; } };
+  function closeSync() {
+    const closing = server;
+    if (!closing) return;
+    server = null;
+    try {
+      closing.close();
+      closing.closeAllConnections?.();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return { mode: 'owner', call, status, select, waitForConnection, start, stop, closeSync, connections, get port() { return server?.address()?.port ?? port; } };
 }

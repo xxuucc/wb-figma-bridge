@@ -136,13 +136,23 @@ export function createTools({ runtime, config, cwd = process.cwd() }) {
     {
       name: 'figma_status',
       description:
-        '查看 WorkBuddy–Figma 按需桥状态：桥是否在运行、已连接的 Figma 文件、当前活动文件、待执行任务、插件路径。默认只读不唤醒（未使用时不产生后台任务）；传 connect:true 会按需拉起桥并等待 Figma 插件自动重连（约 1–2 秒），probe:true 额外读取当前页名。任何 figma_* 操作本身都会自动完成按需连接，无需先手动启动任何服务。',
+        '查看 WorkBuddy–Figma 按需桥状态：桥是否在运行、已连接的 Figma 文件、当前活动文件、待执行任务、保持窗口与插件路径。默认只读不唤醒（未使用时不产生后台任务）；传 connect:true 会按需拉起桥并等待 Figma 插件自动重连（约 1–2 秒），probe:true 额外读取当前页名。任何 figma_* 操作本身都会自动完成按需连接，并在同一需求内复用连接。',
       inputSchema: {
         type: 'object',
         properties: {
           connect: { type: 'boolean', description: '为 true 时按需启动桥并等待 Figma 插件连接（探测 Figma 是否可用）。' },
           probe: { type: 'boolean', description: '为 true 时按需连接并通过插件读取当前文件页名（一次轻量 get_metadata）。' },
         },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'figma_disconnect',
+      description:
+        '主动结束本次 Figma 连接会话：立即停止按需桥并释放本地端口，Figma 插件回到“待命”。一次用户需求内首次调用 figma_* 后连接会在保持窗口内复用；需求全部完成、确定不再操作 Figma 时（如最终答复前）调用一次即可让插件立刻回待命。不要在需求中途调用，否则后续调用需要重新连接。不调用也会在最后一次调用后的保持窗口（WB_FIGMA_HOLD_MS，默认 120 秒）到期后自动释放。',
+      inputSchema: {
+        type: 'object',
+        properties: {},
         additionalProperties: false,
       },
     },
@@ -246,13 +256,14 @@ export function createTools({ runtime, config, cwd = process.cwd() }) {
     },
   ];
 
-  async function invoke(name, rawArgs = {}) {
+  async function invoke(name, rawArgs = {}, options = {}) {
     const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+    const signal = options.signal ?? null;
     try {
       switch (name) {
         case 'figma_status': {
           const wantsConnect = args.connect === true || args.probe === true;
-          const current = await runtime.status({ connect: wantsConnect });
+          const current = await runtime.status({ connect: wantsConnect, signal });
           const output = {
             bridge: {
               baseUrl: config.baseUrl,
@@ -260,32 +271,38 @@ export function createTools({ runtime, config, cwd = process.cwd() }) {
               pluginManifest: config.pluginManifest,
               tokenPath: config.tokenPath,
               shotsDir,
-              lifecycle: 'on-demand：静默时不占用端口、无后台任务；figma_* 调用时自动启动，空闲后自动退出',
+              lifecycle:
+                '按需桥：静默时无后台任务；一次需求内首次调用自动连接并保持（同需求多次调用复用同一连接），需求结束时 figma_disconnect 主动释放或保持窗口到期后自动退出',
             },
             ...current,
           };
           if (args.probe && current.activeConnectionId) {
             try {
-              const { result } = await runtime.call('get_metadata', { depth: 0 }, { timeoutMs: 15_000 });
+              const { result } = await runtime.call('get_metadata', { depth: 0 }, { timeoutMs: 15_000, signal });
               const value = result?.value ?? {};
               output.probe = {
                 currentPage: value.currentPage ? { id: value.currentPage.id, name: value.currentPage.name, type: value.currentPage.type } : null,
                 pages: Array.isArray(value.pages) ? value.pages : undefined,
               };
             } catch (error) {
+              if (error?.code === 'CANCELLED') throw error;
               output.probeError = error.message;
             }
           }
           return { text: JSON.stringify(output, null, 2), isError: false };
         }
+        case 'figma_disconnect': {
+          const result = await runtime.release({ reason: 'tool' });
+          return { text: JSON.stringify(result, null, 2), isError: false };
+        }
         case 'figma_select': {
-          const result = await runtime.select(args.connection);
+          const result = await runtime.select(args.connection, { signal });
           return { text: JSON.stringify({ ok: true, ...result }, null, 2), isError: false };
         }
         case 'figma_read': {
           const method = args.method || 'get_metadata';
           requireMethod(method, READ_METHODS);
-          const { jobId, result } = await runtime.call(method, args.args && typeof args.args === 'object' ? args.args : {});
+          const { jobId, result } = await runtime.call(method, args.args && typeof args.args === 'object' ? args.args : {}, { signal });
           const text = formatOutcome({ operationId: jobId, result, maxChars: args.maxChars });
           return { text, isError: false };
         }
@@ -300,20 +317,20 @@ export function createTools({ runtime, config, cwd = process.cwd() }) {
             if (args.trackCreated) payload.trackCreated = true;
             if (args.verify && typeof args.verify === 'object') payload.verify = args.verify;
           }
-          const { jobId, result } = await runtime.call('use_figma', payload);
+          const { jobId, result } = await runtime.call('use_figma', payload, { signal });
           return { text: formatOutcome({ operationId: jobId, result, maxChars: args.maxChars }), isError: false };
         }
         case 'figma_edit': {
           if (!Array.isArray(args.ops) || !args.ops.length) throw new Error('ops 必须是非空数组');
           const payload = { ops: args.ops };
           if (args.maxOps !== undefined) payload.maxOps = args.maxOps;
-          const { jobId, result } = await runtime.call('batch_edit', payload);
+          const { jobId, result } = await runtime.call('batch_edit', payload, { signal });
           return { text: formatOutcome({ operationId: jobId, result, maxChars: args.maxChars }), isError: false };
         }
         case 'figma_screenshot': {
           let nodeId = args.nodeId;
           if (!nodeId) {
-            const { result: selection } = await runtime.call('get_selection', {}, { timeoutMs: 30_000 });
+            const { result: selection } = await runtime.call('get_selection', {}, { timeoutMs: 30_000, signal });
             const picked = selection?.value?.selection;
             if (!Array.isArray(picked) || picked.length !== 1) {
               throw new Error('未传 nodeId，且当前选区不是单个节点；请先选中一个节点或显式传 nodeId');
@@ -324,19 +341,19 @@ export function createTools({ runtime, config, cwd = process.cwd() }) {
           for (const key of ['scale', 'maxDimension', 'quality', 'contentsOnly']) {
             if (args[key] !== undefined) payload[key] = args[key];
           }
-          const { jobId, result } = await runtime.call('get_screenshot', payload);
+          const { jobId, result } = await runtime.call('get_screenshot', payload, { signal });
           const value = result?.value ?? {};
           const saved = formatOutcome({ operationId: jobId, result, maxChars: 20_000, preferredPath: args.path, baseName: value.name || value.id || 'shot' });
           return { text: saved, isError: false };
         }
         case 'figma_rollback': {
           if (typeof args.operationId !== 'string' || !args.operationId) throw new Error('operationId 必填');
-          const { result } = await runtime.call('rollback', { operationId: args.operationId });
+          const { result } = await runtime.call('rollback', { operationId: args.operationId }, { signal });
           return { text: formatOutcome({ operationId: args.operationId, result, maxChars: args.maxChars }), isError: false };
         }
         case 'figma_call': {
           requireMethod(args.method, ALL_METHODS);
-          const { jobId, result } = await runtime.call(args.method, args.args && typeof args.args === 'object' ? args.args : {});
+          const { jobId, result } = await runtime.call(args.method, args.args && typeof args.args === 'object' ? args.args : {}, { signal });
           return { text: formatOutcome({ operationId: jobId, result, maxChars: args.maxChars }), isError: false };
         }
         default: {

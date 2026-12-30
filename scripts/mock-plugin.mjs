@@ -70,7 +70,7 @@ async function main() {
   for (;;) {
     try {
       if (!connectionId) {
-        const connected = await post('/connect', { name, editorType: 'figma', fileKey: 'mock-file-key', clientId, companionVersion: 'mock-1.1.0' });
+        const connected = await post('/connect', { name, editorType: 'figma', fileKey: 'mock-file-key', clientId, companionVersion: 'mock-1.2.0' });
         connectionId = connected.connectionId;
         announced = false;
         process.stdout.write(`mock plugin connected: ${connectionId}\n`);
@@ -88,7 +88,7 @@ async function main() {
     } catch {
       if (connectionId) {
         connectionId = null;
-        process.stdout.write('mock plugin: bridge went idle, back to standby (no background service)\n');
+        process.stdout.write('mock plugin: bridge released, back to standby (no background service)\n');
       } else if (!announced) {
         announced = true;
         process.stdout.write('mock plugin: standby, waiting for an on-demand bridge from a figma_* call…\n');
